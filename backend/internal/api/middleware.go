@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
@@ -18,19 +19,36 @@ const (
 	requestIDKey  contextKey = "request_id"
 	apiTokenIDKey contextKey = "api_token_id"
 	apiTokenKey   contextKey = "api_token"
+	compatAPIKey  contextKey = "compat_api_key"
 	adminActorKey contextKey = "admin_actor"
 )
 
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
-			requestID = newRequestID()
+		requestID := newRequestID()
+		if clientPrefix := clientRequestIDPrefix(r.Header.Get("X-Request-ID")); clientPrefix != "" {
+			// search_requests.request_id is unique and also anchors usage/billing
+			// writes. Preserve a bounded client correlation prefix, but always add a
+			// server-generated suffix so a reused header cannot roll back accounting.
+			requestID = clientPrefix + "-" + requestID
 		}
 		ctx := context.WithValue(r.Context(), requestIDKey, requestID)
 		w.Header().Set("X-Request-ID", requestID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func clientRequestIDPrefix(value string) string {
+	value = strings.TrimSpace(value)
+	var prefix strings.Builder
+	for index := 0; index < len(value) && prefix.Len() < 32; index++ {
+		character := value[index]
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') || character == '-' || character == '_' || character == '.' {
+			prefix.WriteByte(character)
+		}
+	}
+	return strings.Trim(prefix.String(), "-_.")
 }
 
 func corsMiddleware(origins []string) func(http.Handler) http.Handler {
@@ -157,6 +175,45 @@ func bearerToken(r *http.Request) string {
 		return key
 	}
 	return ""
+}
+
+// apiTokenCredential returns the normal header credential first, then a
+// compatibility credential injected by a narrowly scoped route middleware.
+// Admin authentication intentionally continues to use bearerToken directly.
+func apiTokenCredential(r *http.Request) string {
+	if token := bearerToken(r); token != "" {
+		return token
+	}
+	token, _ := r.Context().Value(compatAPIKey).(string)
+	return strings.TrimSpace(token)
+}
+
+// tavilyBodyAPIKeyMiddleware accepts the legacy Tavily JSON authentication
+// shape on Tavily-compatible routes only. The body is restored so the handler
+// can decode it normally, and header credentials retain precedence.
+func tavilyBodyAPIKeyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if bearerToken(r) != "" || r.Body == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		body, err := readBody(r)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid body")
+			return
+		}
+		var payload struct {
+			APIKey string `json:"api_key"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil {
+			if token := strings.TrimSpace(payload.APIKey); token != "" {
+				ctx := context.WithValue(r.Context(), compatAPIKey, token)
+				r = r.WithContext(ctx)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func newRequestID() string {

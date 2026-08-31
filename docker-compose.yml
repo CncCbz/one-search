@@ -1,8 +1,10 @@
 services:
   app:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: Dockerfile
+      target: all-in-one
     environment:
       APP_ENV: ${APP_ENV:-production}
       POSTGRES_DB: ${POSTGRES_DB:-one_search}
@@ -30,6 +32,12 @@ services:
       - postgres_data:/var/lib/postgresql/data
     ports:
       - "${HOST_PORT:-5173}:80"
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
 
 volumes:
   postgres_data:

@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.one-search-install.lock/
 
 # logs / os junk
 *.log
@@ -18,4 +19,5 @@ frontend/dist/
 # coverage / local agent / design drafts
 coverage/
 .pi-subagents/
-docs/
+docs/*
+!docs/extract.md
